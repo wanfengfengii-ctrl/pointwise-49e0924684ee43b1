@@ -1,18 +1,21 @@
 import argparse
 from contextlib import closing
+from dataclasses import asdict
 
 from common import ApiError, fields, integer, query_integer, require_show, text
 from dispatch.attempts import AttemptStore, connection_name
 from dispatch.delivery import deliver_order, handle_short_report
+from dispatch.groups import GroupStore
 from dispatch.orders import OrderStore
 from lamp.http import LampClient
 from plan.http import handle_preview, handle_read_preview
+from plan.preview import require_planned_cue
 from plan.store import PreviewStore
 from review.archive import BookArchive
 from review.http import handle_close_book, handle_read_book
 from score.http import handle_read_revision, handle_score_write
 from score.store import ScoreStore
-from wire import CONNECTION_HEADER, make_server
+from wire import CONNECTION_HEADER, WireError, make_server
 
 
 def handle_send(orders, attempts, lamps, show, body):
@@ -28,6 +31,109 @@ def handle_send(orders, attempts, lamps, show, body):
         transport = (connection_name(raw['connection']), integer(raw['short'], 'short', 0, attempts.short_pool - 1))
     order = orders.accept_order(show, request_id, preview_id, cue_id, target)
     return 200, deliver_order(orders, attempts, lamps, order, transport).result()
+
+
+def _validate_group_members(body):
+    raw_members = body['members']
+    if not isinstance(raw_members, list) or len(raw_members) != 2:
+        raise ApiError(400, 'invalid_members', 'members must contain exactly two items')
+    parsed = []
+    for member in raw_members:
+        fields(member, ('request_id', 'cue_id', 'target'))
+        parsed.append((text(member['request_id'], 'request_id'),
+                       text(member['cue_id'], 'cue_id'),
+                       text(member['target'], 'target')))
+    request_ids = [request_id for request_id, _cue_id, _target in parsed]
+    if len(set(request_ids)) != 2:
+        raise ApiError(409, 'duplicate_member', 'The two original request numbers must differ')
+    if len({cue_id for _rid, cue_id, _target in parsed}) != 2:
+        raise ApiError(409, 'duplicate_member', 'The two cards must be distinct')
+    return parsed
+
+
+def handle_prepare_group(groups: GroupStore, previews, lamps, show, body):
+    fields(body, ('show', 'group_id', 'preview_id', 'members'))
+    require_show(body['show'], show)
+    group_id = text(body['group_id'], 'group_id')
+    preview_id = integer(body['preview_id'], 'preview_id', 1)
+    parsed = _validate_group_members(body)
+
+    resolved = []
+    for request_id, cue_id, target in parsed:
+        cue = require_planned_cue(previews, show, preview_id, cue_id)
+        if cue.lamp != target:
+            raise ApiError(409, 'wrong_target', 'Target differs from the frozen cue')
+        resolved.append((request_id, cue))
+
+    # The opening pair shares one beat and plays on two different lamp stations.
+    if resolved[0][1].beat != resolved[1][1].beat:
+        raise ApiError(409, 'group_rule_conflict', 'Group cards must share the same beat')
+    if resolved[0][1].lamp == resolved[1][1].lamp:
+        raise ApiError(409, 'group_rule_conflict', 'Group cards must target different lamps')
+
+    group = groups.accept_group(show, group_id, preview_id, resolved)
+
+    # Confirm (and re-confirm) durable preparation at every station.  A held or
+    # failed exchange leaves any previously verified flag intact, so the group
+    # stays continuable; an as-yet unverified lamp remains false.
+    cue_by_request = {request_id: cue for request_id, cue in resolved}
+    for member in group.members:
+        lamp = lamps.get(member.target)
+        if lamp is None:
+            continue
+        preparation = {'show': show, 'group_id': group_id, 'request_id': member.request_id,
+                       'preview_id': preview_id, 'cue': asdict(cue_by_request[member.request_id])}
+        try:
+            lamp.prepare_card(preparation)
+        except WireError:
+            continue
+        groups.mark_prepared(show, group_id, member.request_id)
+
+    fresh = groups.get_group(show, group_id)
+    return 200, {'group_id': group_id,
+                 'prepared': {member.target: member.prepared for member in fresh.members}}
+
+
+def _release_payload(groups: GroupStore, orders: OrderStore, show, group):
+    return {
+        'group_id': group.group_id,
+        'status': 'released' if group.released else 'pending',
+        'orders': {member.request_id: orders.get_order(show, member.request_id).result()
+                   for member in group.members},
+    }
+
+
+def handle_release_group(groups: GroupStore, orders: OrderStore, attempts, lamps, show, body):
+    fields(body, ('show', 'group_id'))
+    require_show(body['show'], show)
+    group_id = text(body['group_id'], 'group_id')
+    group = groups.get_group(show, group_id)
+    if group is None:
+        raise ApiError(404, 'unknown_group', 'Unknown accepted group for this show')
+
+    if not group.released:
+        if not group.all_prepared:
+            return 200, _release_payload(groups, orders, show, group)
+        group = groups.mark_released(show, group_id)
+
+    # Persistent release is the gate; ordinary delivery/retry machinery then
+    # settles each original order against the lamp's actual flash.
+    for member in group.members:
+        order = orders.get_order(show, member.request_id)
+        deliver_order(orders, attempts, lamps, order, None)
+
+    fresh = groups.get_group(show, group_id)
+    return 200, _release_payload(groups, orders, show, fresh)
+
+
+def handle_group_qualification(groups: GroupStore, show, query):
+    fields(query, ('show', 'request_id'))
+    require_show(query['show'], show)
+    request_id = text(query['request_id'], 'request_id')
+    qualification = groups.qualification(show, request_id)
+    if qualification is None:
+        raise ApiError(404, 'unknown_request', 'Unknown dispatch request for this show')
+    return 200, qualification
 
 
 def handle_lookup(orders, show, query):
@@ -58,13 +164,17 @@ def serve_duty(path, show, lamp_ports, port=0, short_pool=2):
              for lamp, endpoint in lamp_ports.items()}
     scores, previews = ScoreStore(path), PreviewStore(path)
     orders, attempts, archive = OrderStore(path, previews), AttemptStore(path, short_pool), BookArchive(path)
-    for store in (scores, previews, orders, attempts, archive):
+    groups = GroupStore(path)
+    for store in (scores, previews, orders, groups, attempts, archive):
         store.initialize()
     routes = {
         ('POST', '/score_write'): lambda req: handle_score_write(scores, show, req.body),
         ('GET', '/revision'): lambda req: handle_read_revision(scores, show, req.query),
         ('POST', '/preview'): lambda req: handle_preview(scores, previews, lamps, show, req.body),
         ('GET', '/preview'): lambda req: handle_read_preview(previews, show, req.query),
+        ('POST', '/prepare_group'): lambda req: handle_prepare_group(groups, previews, lamps, show, req.body),
+        ('POST', '/release_group'): lambda req: handle_release_group(groups, orders, attempts, lamps, show, req.body),
+        ('GET', '/group_qualification'): lambda req: handle_group_qualification(groups, show, req.query),
         ('POST', '/send'): lambda req: handle_send(orders, attempts, lamps, show, req.body),
         ('GET', '/lookup'): lambda req: handle_lookup(orders, show, req.query),
         ('GET', '/dispatch_fact'): lambda req: _dispatch_fact(orders, attempts, show, req.query),

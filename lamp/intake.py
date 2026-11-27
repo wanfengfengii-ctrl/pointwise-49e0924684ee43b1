@@ -30,6 +30,29 @@ def validate_delivery(show, lamp, body, connection, fact):
                           integer(fact['preview_id'], 'preview_id', 1), cue, connection, short)
 
 
-def execute_cue(store, show, lamp, body, connection, fact):
+def verify_release(delivery: ExecutionInput, qualification):
+    """A grouped member only flashes on a verifiable, matching release.
+
+    ``qualification is None`` means no release check is in scope (direct in-process
+    callers); the HTTP path always supplies a fetched fact or raises HTTP 503.
+    """
+    if qualification is None or not qualification.get('grouped'):
+        return
+    if qualification.get('status') != 'released' or qualification.get('released') is not True:
+        raise ApiError(409, 'group_not_released', 'This group has not been released yet')
+    if (qualification.get('show') != delivery.show
+            or qualification.get('request_id') != delivery.request_id
+            or qualification.get('preview_id') != delivery.preview_id):
+        raise ApiError(409, 'release_mismatch', 'Release qualification belongs to another card')
+    try:
+        qualified_cue = PlannedCue.from_record(qualification['cue'])
+    except (KeyError, TypeError) as exc:
+        raise ApiError(503, 'release_unavailable', 'Invalid release qualification') from exc
+    if qualified_cue != delivery.cue:
+        raise ApiError(409, 'release_mismatch', 'Release qualification fixes another cue')
+
+
+def execute_cue(store, show, lamp, body, connection, fact, qualification=None):
     delivery = validate_delivery(show, lamp, body, connection, fact)
+    verify_release(delivery, qualification)
     return record_or_replay(store, delivery)

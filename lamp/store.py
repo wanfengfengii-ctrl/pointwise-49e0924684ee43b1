@@ -22,6 +22,11 @@ class LampStore:
                     PRIMARY KEY (show, lamp, connection, short),
                     FOREIGN KEY (show, lamp, number) REFERENCES flashes(show, lamp, number)
                 );
+                CREATE TABLE IF NOT EXISTS prepared_cards (
+                    show TEXT NOT NULL, lamp TEXT NOT NULL, request_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL, preview_id INTEGER NOT NULL, cue TEXT NOT NULL,
+                    PRIMARY KEY (show, lamp, request_id)
+                );
             ''')
 
     def transaction(self):
@@ -65,3 +70,13 @@ class LampStore:
     def load_flash(self, show, lamp, number):
         return self._one('SELECT * FROM flashes WHERE show = ? AND lamp = ? AND number = ?',
                          (show, lamp, number))
+
+    def commit_prepared_card(self, db, show, lamp, request_id, group_id, preview_id, cue):
+        db.execute('INSERT INTO prepared_cards(show, lamp, request_id, group_id, preview_id, cue) '
+                   'VALUES (?, ?, ?, ?, ?, ?) '
+                   'ON CONFLICT(show, lamp, request_id) DO NOTHING',
+                   (show, lamp, request_id, group_id, preview_id, encode(cue)))
+
+    def load_prepared_card(self, show, lamp, request_id, db=None):
+        return self._one('SELECT * FROM prepared_cards WHERE show = ? AND lamp = ? AND request_id = ?',
+                         (show, lamp, request_id), db)

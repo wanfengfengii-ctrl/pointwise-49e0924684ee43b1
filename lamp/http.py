@@ -6,6 +6,7 @@ from common import ApiError, fields, integer, query_integer, require_show, text
 from dispatch.attempts import connection_name
 from lamp.history import ActualFlash, find_attempt_flash, read_flash
 from lamp.intake import execute_cue
+from lamp.preparation import accept_preparation
 from lamp.store import LampStore
 from wire import CONNECTION_HEADER, WireError, fetch, make_server, query_path
 
@@ -19,6 +20,12 @@ class LampClient:
                                headers={CONNECTION_HEADER: connection})
         if status != 200:
             raise WireError(f'Lamp did not confirm delivery, HTTP {status}')
+        return report
+
+    def prepare_card(self, preparation):
+        status, report = fetch(self.port, 'POST', '/prepare_card', preparation)
+        if status != 200:
+            raise WireError(f'Lamp did not confirm preparation, HTTP {status}')
         return report
 
     def _read(self, path):
@@ -52,6 +59,17 @@ def _read_fact(duty_port, show, connection, short):
     return fact
 
 
+def _read_qualification(duty_port, show, request_id):
+    route = query_path('/group_qualification', show=show, request_id=request_id)
+    try:
+        status, qualification = fetch(duty_port, 'GET', route)
+    except WireError as exc:
+        raise ApiError(503, 'release_unavailable', 'Unable to verify the group release') from exc
+    if status != 200:
+        raise ApiError(503, 'release_unavailable', 'Unable to verify the group release')
+    return qualification
+
+
 def handle_execute(store, show, lamp, duty_port, request):
     body = fields(request.body, ('show', 'request_id', 'preview_id', 'cue', 'short'))
     require_show(body['show'], show)
@@ -61,8 +79,14 @@ def handle_execute(store, show, lamp, duty_port, request):
     connection = connection_name(connections[0])
     short = integer(body['short'], 'short')
     fact = _read_fact(duty_port, show, connection, short)
-    execute_cue(store, show, lamp, body, connection, fact)
+    request_id = text(body['request_id'], 'request_id')
+    qualification = _read_qualification(duty_port, show, request_id)
+    execute_cue(store, show, lamp, body, connection, fact, qualification)
     return 200, {'short': short}
+
+
+def handle_prepare_card(store, show, lamp, request):
+    return 200, accept_preparation(store, show, lamp, request.body)
 
 
 def _flash_response(flash):
@@ -92,6 +116,7 @@ def serve_lamp(path, show, lamp, duty_port, port=0):
     store.initialize()
     routes = {
         ('POST', '/execute'): lambda req: handle_execute(store, show, lamp, duty_port, req),
+        ('POST', '/prepare_card'): lambda req: handle_prepare_card(store, show, lamp, req),
         ('GET', '/attempt_result'): lambda req: _handle_attempt_result(store, show, lamp, req.query),
         ('GET', '/flash'): lambda req: _handle_flash(store, show, lamp, req.query),
     }

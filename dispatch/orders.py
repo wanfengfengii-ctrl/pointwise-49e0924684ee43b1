@@ -37,12 +37,16 @@ class OrderStore:
                 CREATE TABLE IF NOT EXISTS orders (
                     show TEXT NOT NULL, request_id TEXT NOT NULL,
                     preview_id INTEGER NOT NULL REFERENCES previews(id), cue TEXT NOT NULL,
-                    actual_lamp TEXT, flash_number INTEGER,
+                    actual_lamp TEXT, flash_number INTEGER, group_id TEXT,
                     PRIMARY KEY (show, request_id),
                     CHECK ((actual_lamp IS NULL) = (flash_number IS NULL)),
                     CHECK (flash_number IS NULL OR flash_number > 0)
                 )
             ''')
+            # Databases created before grouped release lacked the linkage column.
+            columns = {row[1] for row in db.execute('PRAGMA table_info(orders)')}
+            if 'group_id' not in columns:
+                db.execute('ALTER TABLE orders ADD COLUMN group_id TEXT')
 
     @staticmethod
     def _order(row):

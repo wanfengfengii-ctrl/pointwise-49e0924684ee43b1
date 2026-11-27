@@ -50,6 +50,7 @@ class LampRelay:
         self.executed = []
         self.http = RunningServer(make_server(0, {
             ('POST', '/execute'): self.execute,
+            ('POST', '/prepare_card'): self.prepare_card,
             ('GET', '/attempt_result'): self.attempt_result,
             ('GET', '/flash'): self.flash,
         }))
@@ -69,6 +70,9 @@ class LampRelay:
             self.held[key] = delivery
             return 503, {'error': 'reply_held'}
         return status, response
+
+    def prepare_card(self, request):
+        return fetch(self.target, 'POST', '/prepare_card', request.body)
 
     def attempt_result(self, request):
         return fetch(self.target, 'GET', query_path('/attempt_result', **request.query))

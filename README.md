@@ -62,3 +62,12 @@ python3 -B -m lamp.http --db beta.sqlite3 --show qinghe --lamp beta --duty-port 
 | 灯台 `GET /flash` | `show`, `number` | 当前台指定实际灯次的记录 |
 
 错误响应包含 `error` 和 `message`。400 用于非法输入，包括负拍、非整数拍、布尔拍、缺拍位、谱稿引用未声明段和候选缺目标。404 用于找不到场次、修订、选段、固定卡项、原请求、实亮或册号。409 用于同号异参、目标不符、任次归属冲突及无法匹配发卡事实。灯台暂时无法读取值班端的已受理事实时返回 503。投递失答、任次结果尚未能查实或领队暂时无法核对实亮时，值班端保留欠查状态。未查实的请求没有成功灯次，也不会进入固定册页。
+
+## 同拍双卡备组与放行
+
+完整契约见 `GROUP_RELEASE.md`，样例核验脚本为 `group_demo.py`（`group_scenario.py` 仍演示原有单卡流程并提供 `RelayRehearsal`）。
+
+- `POST /prepare_group` 收 `show`、`group_id`、`preview_id` 和恰含两项的 `members`（`request_id`、`cue_id`、`target`）。两卡须在同一固定校样中、拍位相同、目标台不同且与校样相符，两卡 ID 与两个原号均不同。首次受理即在同一事务保留组与两张原单，返回 `{"group_id":"G","prepared":{"alpha":true,"beta":false}}`；同组同参（数组成员顺序可换）续办返回同一形状，同组异参或原号被普通单/他组占用返回 409 且不留半组。
+- `POST /release_group` 收 `show`、`group_id`，未知组 404。返回 `group_id`、`status`（未齐备为 `pending`，齐备后持久放行则为 `released`）和以两个原号为键、值同 `/lookup` 原单格式的 `orders`。放行后仍可能有 `pending` 原单，重入本入口即按原组续办、复领原灯次。
+- 备妥只写灯台的持久备卡（灯台内部 `POST /prepare_card`，幂等再确认），不产生实亮。灯台 `/execute` 会向值班端 `GET /group_qualification?show=&request_id=` 核实：普通原单返回 `{"grouped":false}` 照常点亮；组员只有在组已持久 `released` 且资格与本组本卡相符时才首次实亮，未放行返回 409、暂不可核实返回 503，均不写灯。
+- 组员原单仍走 `/send`、`/lookup`、`/close_book` 与 `/read_book`：放行前 `/send` 只得到待查，结册欠查两张原号；两张原单都查实后方可结册，旧册仍按原册号复读。未归组的普通单卡行为不变。
